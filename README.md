@@ -81,6 +81,29 @@ python scripts/transcribe_call.py \
 
 - `outputs/<文件名>.dialogue.txt`
 
+## 单声道通话录音如何区分两个人？
+
+如果你的通话录音是单声道（mono，常见于系统通话录音），脚本可以用 `cam++` 的说话人 embedding + 聚类来做简单的说话人分离（diarization）。
+
+启用示例（两个人）：
+
+```bash
+python scripts/transcribe_call.py \
+  --input "incoming_files/xxx.mp3" \
+  --out_dir outputs \
+  --mode auto \
+  --device mps \
+  --disable_update \
+  --skip_full_asr \
+  --num_speakers 2 \
+  --spk_device cpu
+```
+
+说明：
+
+- 输出里会出现 `[SPK0]`、`[SPK1]` 标签。
+- 这类 diarization 对“重叠说话/背景噪声”会差一些，但对一般两人轮流说话的通话录音通常可用。
+
 ## 参数说明（常用）
 
 - `--mode auto`：自动判断声道；stereo 走拆声道流程，非 stereo 则走单声道流程。

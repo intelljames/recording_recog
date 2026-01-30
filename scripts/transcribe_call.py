@@ -470,7 +470,10 @@ def generate_dialogue_txt_mono(
     max_seg_ms: int,
     min_seg_ms: int,
     max_turns: int,
+    num_speakers: int,
+    spk_device: str,
 ) -> None:
+    import numpy as np
     import soundfile as sf
     from funasr import AutoModel
 
@@ -484,6 +487,89 @@ def generate_dialogue_txt_mono(
     audio, sr = sf.read(str(wav))
     if sr != 16000:
         raise RuntimeError(f"Expected 16k wav, got sr={sr}: {wav}")
+
+    if isinstance(audio, np.ndarray) and audio.ndim == 2:
+        audio = audio[:, 0]
+    audio = np.asarray(audio)
+    if audio.dtype != np.float32:
+        audio = audio.astype(np.float32, copy=False)
+
+    def diarize_with_campp(segs_in: List[Tuple[int, int]]) -> List[str]:
+        if not num_speakers or num_speakers <= 1 or len(segs_in) < num_speakers:
+            return ["SPK0"] * len(segs_in)
+
+        try:
+            from sklearn.cluster import AgglomerativeClustering
+        except Exception:
+            return ["SPK0"] * len(segs_in)
+
+        cam_key = f"cam++|{spk_device}|disable_update={disable_update}"
+        cam = _AUTOMODEL_CACHE.get(cam_key)
+        if cam is None:
+            cam = AutoModel(
+                model="cam++", device=spk_device, disable_update=disable_update
+            )
+            _AUTOMODEL_CACHE[cam_key] = cam
+
+        max_embed_ms = 6000
+        chunks: List[np.ndarray] = []
+        for b_ms, e_ms in segs_in:
+            b = max(0, int(b_ms * sr / 1000))
+            e = min(len(audio), int(e_ms * sr / 1000))
+            if e <= b:
+                chunks.append(audio[0:0])
+                continue
+            max_len = int(max_embed_ms * sr / 1000)
+            if e - b > max_len:
+                mid = (b + e) // 2
+                b2 = max(b, mid - max_len // 2)
+                e2 = min(e, b2 + max_len)
+                chunks.append(audio[b2:e2])
+            else:
+                chunks.append(audio[b:e])
+
+        embeddings: List[np.ndarray] = []
+        i = 0
+        while i < len(chunks):
+            batch = chunks[i : i + 32]
+            res = cam.generate(input=batch)
+            if not isinstance(res, list):
+                res = [res]
+            for item in res:
+                emb = item.get("spk_embedding") if isinstance(item, dict) else None
+                if emb is None:
+                    embeddings.append(np.zeros((1,), dtype=np.float32))
+                    continue
+                try:
+                    import torch
+
+                    if isinstance(emb, torch.Tensor):
+                        vec = emb.detach().cpu().numpy().reshape(-1)
+                    else:
+                        vec = np.asarray(emb).reshape(-1)
+                except Exception:
+                    vec = np.asarray(emb).reshape(-1)
+                embeddings.append(vec.astype(np.float32, copy=False))
+            i += len(batch)
+
+        if len(embeddings) != len(segs_in):
+            return ["SPK0"] * len(segs_in)
+
+        X = np.stack(embeddings, axis=0)
+        try:
+            labels = AgglomerativeClustering(n_clusters=num_speakers).fit_predict(X)
+        except Exception:
+            return ["SPK0"] * len(segs_in)
+
+        remap: Dict[int, int] = {}
+        next_id = 0
+        out_ids: List[int] = []
+        for lab in labels.tolist():
+            if lab not in remap:
+                remap[lab] = next_id
+                next_id += 1
+            out_ids.append(remap[lab])
+        return [f"SPK{sid}" for sid in out_ids]
 
     use_sensevoice = "SenseVoice" in str(model_name)
     cache_key = f"seg_asr|{model_name}|{device}|punc={'none' if use_sensevoice else 'ct-punc'}|disable_update={disable_update}"
@@ -500,6 +586,8 @@ def generate_dialogue_txt_mono(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         pending: Optional[Tuple[int, int, str, str]] = None
+
+        speaker_labels = diarize_with_campp(segs)
 
         def flush_text_turn(turn: Tuple[int, int, str, str]) -> None:
             b, e, spk, txt = turn
@@ -524,7 +612,7 @@ def generate_dialogue_txt_mono(
             pending = new_turn
 
         batch_audio: List[Any] = []
-        batch_meta: List[Tuple[int, int]] = []
+        batch_meta: List[Tuple[int, int, int]] = []
 
         def flush_batch() -> None:
             nonlocal batch_audio, batch_meta
@@ -536,7 +624,7 @@ def generate_dialogue_txt_mono(
             res = model.generate(input=batch_audio, cache={}, batch_size_s=0, **kwargs)
             if not isinstance(res, list):
                 res = [res]
-            for (b, e), r0 in zip(batch_meta, res):
+            for (b, e, seg_idx), r0 in zip(batch_meta, res):
                 text = r0.get("text") if isinstance(r0, dict) else None
                 if not isinstance(text, str) or not text.strip():
                     continue
@@ -550,17 +638,22 @@ def generate_dialogue_txt_mono(
                         text = rich_transcription_postprocess(text)
                     except Exception:
                         pass
-                merge_or_flush((b, e, "SPK0", text.strip()))
+                spk = (
+                    speaker_labels[seg_idx]
+                    if 0 <= seg_idx < len(speaker_labels)
+                    else "SPK0"
+                )
+                merge_or_flush((b, e, spk, text.strip()))
             batch_audio = []
             batch_meta = []
 
-        for b_ms, e_ms in segs:
+        for seg_idx, (b_ms, e_ms) in enumerate(segs):
             b = max(0, int(b_ms * sr / 1000))
             e = min(len(audio), int(e_ms * sr / 1000))
             if e - b < int(0.2 * sr):
                 continue
             batch_audio.append(audio[b:e])
-            batch_meta.append((b_ms, e_ms))
+            batch_meta.append((b_ms, e_ms, seg_idx))
             if len(batch_audio) >= 16:
                 flush_batch()
 
@@ -753,6 +846,17 @@ def main() -> int:
         help="Limit number of VAD segments per channel for --dialogue (0 = no limit)",
     )
     parser.add_argument(
+        "--num_speakers",
+        type=int,
+        default=0,
+        help="For mono recordings: cluster into N speakers (e.g. 2). 0 disables diarization",
+    )
+    parser.add_argument(
+        "--spk_device",
+        default="cpu",
+        help="Device for speaker embeddings (cam++). Default cpu",
+    )
+    parser.add_argument(
         "--skip_full_asr",
         action="store_true",
         help="Skip full-file ASR per channel; only generate dialogue txt",
@@ -854,6 +958,8 @@ def main() -> int:
                 max_seg_ms=args.max_seg_ms,
                 min_seg_ms=args.min_seg_ms,
                 max_turns=args.max_turns,
+                num_speakers=args.num_speakers,
+                spk_device=args.spk_device,
             )
             return 0
 
