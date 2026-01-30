@@ -8,6 +8,7 @@ __pycache__/
 # Inputs/outputs may contain private audio/text
 incoming_files/
 outputs/
+outputs_test/
 
 # Virtualenvs/conda
 .venv/

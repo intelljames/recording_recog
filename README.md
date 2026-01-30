@@ -81,6 +81,33 @@ python scripts/transcribe_call.py \
 
 - `outputs/<文件名>.dialogue.txt`
 
+## 批量转写（指定目录）
+
+`--input` 也可以直接给一个目录，脚本会把目录下的音频文件逐个处理；并且会在 `outputs/` 下为每个输入文件创建一个同名子目录。
+
+示例：
+
+```bash
+python scripts/transcribe_call.py \
+  --input "incoming_files" \
+  --out_dir outputs \
+  --recursive \
+  --mode auto \
+  --device mps \
+  --disable_update \
+  --skip_full_asr
+```
+
+输出示例：
+
+```text
+outputs/
+  xxx/
+    xxx.dialogue.txt
+  yyy/
+    yyy.dialogue.txt
+```
+
 ## 单声道通话录音如何区分两个人？
 
 如果你的通话录音是单声道（mono，常见于系统通话录音），脚本可以用 `cam++` 的说话人 embedding + 聚类来做简单的说话人分离（diarization）。

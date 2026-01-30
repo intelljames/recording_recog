@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,9 @@ _AUTOMODEL_CACHE: Dict[str, Any] = {}
 class AudioInfo:
     channels: int
     sample_rate: int
+
+
+SUPPORTED_EXTS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus"}
 
 
 def run(cmd: List[str]) -> subprocess.CompletedProcess:
@@ -147,6 +151,51 @@ def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+def safe_stem(name: str) -> str:
+    # Keep most characters (including CJK), just normalize whitespace and separators.
+    s = name.strip().replace(" ", "_")
+    s = s.replace(os.sep, "_")
+    if os.altsep:
+        s = s.replace(os.altsep, "_")
+    s = re.sub(r"[_]{2,}", "_", s)
+    return s or "input"
+
+
+def iter_input_files(input_path: Path, recursive: bool) -> List[Path]:
+    if input_path.is_file():
+        return [input_path]
+    if not input_path.is_dir():
+        raise RuntimeError(f"Input path not found: {input_path}")
+
+    files: List[Path] = []
+    it = input_path.rglob("*") if recursive else input_path.glob("*")
+    for p in it:
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS:
+            files.append(p)
+    files.sort(key=lambda x: x.name)
+    return files
+
+
+def ensure_out_subdir(out_root: Path, input_file: Path, overwrite: bool) -> Path:
+    base = safe_stem(input_file.stem)
+    d = out_root / base
+    if overwrite:
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    if not d.exists():
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    i = 1
+    while True:
+        cand = out_root / f"{base}__{i}"
+        if not cand.exists():
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        i += 1
 
 
 def format_transcript_from_result(
@@ -792,9 +841,21 @@ def main() -> int:
         description="Transcribe a phone call audio with FunASR"
     )
     parser.add_argument(
-        "--input", required=True, help="Path to input audio (aac/mp3/wav/m4a)"
+        "--input",
+        required=True,
+        help="Path to input audio file, or a directory of audio files",
     )
     parser.add_argument("--out_dir", default="outputs", help="Output directory")
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="When --input is a directory, scan recursively",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing output folder if name conflicts",
+    )
     parser.add_argument(
         "--mode",
         default="auto",
@@ -874,107 +935,116 @@ def main() -> int:
         args.dialogue = True
 
     input_path = Path(args.input).expanduser().resolve()
-    out_dir = Path(args.out_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = Path(args.out_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
 
-    info = ffprobe_audio_info(input_path)
-    base = input_path.stem.replace(" ", "_")
+    input_files = iter_input_files(input_path, recursive=args.recursive)
+    if not input_files:
+        raise RuntimeError(f"No supported audio files found under: {input_path}")
 
-    mode = args.mode
-    if mode == "auto":
-        mode = "split_channels" if info.channels == 2 else "diarize"
+    for in_file in input_files:
+        out_dir = ensure_out_subdir(out_root, in_file, overwrite=args.overwrite)
+        info = ffprobe_audio_info(in_file)
+        base = safe_stem(in_file.stem)
 
-    if mode == "split_channels":
-        if info.channels != 2:
-            raise RuntimeError(
-                f"split_channels requires stereo input, got channels={info.channels}"
-            )
-        wav0 = out_dir / f"{base}.ch0.wav"
-        wav1 = out_dir / f"{base}.ch1.wav"
-        ffmpeg_split_stereo_to_mono_16k(input_path, wav0, wav1)
+        mode = args.mode
+        if mode == "auto":
+            mode = "split_channels" if info.channels == 2 else "diarize"
 
-        if not args.skip_full_asr:
-            result0, _ = transcribe(
-                wav0,
-                out_dir / f"{base}.ch0",
+        if mode == "split_channels":
+            if info.channels != 2:
+                raise RuntimeError(
+                    f"split_channels requires stereo input, got channels={info.channels}: {in_file}"
+                )
+            wav0 = out_dir / f"{base}.ch0.wav"
+            wav1 = out_dir / f"{base}.ch1.wav"
+            ffmpeg_split_stereo_to_mono_16k(in_file, wav0, wav1)
+
+            if not args.skip_full_asr:
+                result0, _ = transcribe(
+                    wav0,
+                    out_dir / f"{base}.ch0",
+                    device=args.device,
+                    use_spk=False,
+                    model_name=args.model,
+                    disable_update=args.disable_update,
+                )
+                result1, _ = transcribe(
+                    wav1,
+                    out_dir / f"{base}.ch1",
+                    device=args.device,
+                    use_spk=False,
+                    model_name=args.model,
+                    disable_update=args.disable_update,
+                )
+
+                combined = []
+                combined.append("=== Channel 0 ===")
+                combined.append(
+                    format_transcript_from_result(
+                        result0, default_speaker="CH0"
+                    ).strip()
+                )
+                combined.append("")
+                combined.append("=== Channel 1 ===")
+                combined.append(
+                    format_transcript_from_result(
+                        result1, default_speaker="CH1"
+                    ).strip()
+                )
+                combined_txt = (
+                    "\n".join([x for x in combined if x is not None]).strip() + "\n"
+                )
+                write_text(out_dir / f"{base}.combined.txt", combined_txt)
+
+            if args.dialogue:
+                generate_dialogue_txt_stereo(
+                    wav0=wav0,
+                    wav1=wav1,
+                    out_path=out_dir / f"{base}.dialogue.txt",
+                    device=args.device,
+                    model_name=args.model,
+                    disable_update=args.disable_update,
+                    merge_gap_ms=args.merge_gap_ms,
+                    max_seg_ms=args.max_seg_ms,
+                    min_seg_ms=args.min_seg_ms,
+                    max_turns=args.max_turns,
+                )
+            continue
+
+        if mode == "diarize":
+            wav = out_dir / f"{base}.mono16k.wav"
+            ffmpeg_to_wav_mono_16k(in_file, wav)
+
+            if args.dialogue:
+                generate_dialogue_txt_mono(
+                    wav=wav,
+                    out_path=out_dir / f"{base}.dialogue.txt",
+                    device=args.device,
+                    model_name=args.model,
+                    disable_update=args.disable_update,
+                    merge_gap_ms=args.merge_gap_ms,
+                    max_seg_ms=args.max_seg_ms,
+                    min_seg_ms=args.min_seg_ms,
+                    max_turns=args.max_turns,
+                    num_speakers=args.num_speakers,
+                    spk_device=args.spk_device,
+                )
+                continue
+
+            transcribe(
+                wav,
+                out_dir / f"{base}.diarize",
                 device=args.device,
-                use_spk=False,
+                use_spk=True,
                 model_name=args.model,
                 disable_update=args.disable_update,
             )
-            result1, _ = transcribe(
-                wav1,
-                out_dir / f"{base}.ch1",
-                device=args.device,
-                use_spk=False,
-                model_name=args.model,
-                disable_update=args.disable_update,
-            )
+            continue
 
-            # Create a simple combined view (not time-sorted; keeps per-channel transcript)
-            combined = []
-            combined.append("=== Channel 0 ===")
-            combined.append(
-                format_transcript_from_result(result0, default_speaker="CH0").strip()
-            )
-            combined.append("")
-            combined.append("=== Channel 1 ===")
-            combined.append(
-                format_transcript_from_result(result1, default_speaker="CH1").strip()
-            )
-            combined_txt = (
-                "\n".join([x for x in combined if x is not None]).strip() + "\n"
-            )
-            write_text(out_dir / f"{base}.combined.txt", combined_txt)
+        raise RuntimeError(f"Unknown mode: {mode}")
 
-        if args.dialogue:
-            generate_dialogue_txt_stereo(
-                wav0=wav0,
-                wav1=wav1,
-                out_path=out_dir / f"{base}.dialogue.txt",
-                device=args.device,
-                model_name=args.model,
-                disable_update=args.disable_update,
-                merge_gap_ms=args.merge_gap_ms,
-                max_seg_ms=args.max_seg_ms,
-                min_seg_ms=args.min_seg_ms,
-                max_turns=args.max_turns,
-            )
-        return 0
-
-    if mode == "diarize":
-        # For non-stereo inputs, default to a single-speaker dialogue txt.
-        wav = out_dir / f"{base}.mono16k.wav"
-        ffmpeg_to_wav_mono_16k(input_path, wav)
-
-        if args.dialogue:
-            generate_dialogue_txt_mono(
-                wav=wav,
-                out_path=out_dir / f"{base}.dialogue.txt",
-                device=args.device,
-                model_name=args.model,
-                disable_update=args.disable_update,
-                merge_gap_ms=args.merge_gap_ms,
-                max_seg_ms=args.max_seg_ms,
-                min_seg_ms=args.min_seg_ms,
-                max_turns=args.max_turns,
-                num_speakers=args.num_speakers,
-                spk_device=args.spk_device,
-            )
-            return 0
-
-        # Fallback: keep previous behavior as a plain transcript.
-        transcribe(
-            wav,
-            out_dir / f"{base}.diarize",
-            device=args.device,
-            use_spk=True,
-            model_name=args.model,
-            disable_update=args.disable_update,
-        )
-        return 0
-
-    raise RuntimeError(f"Unknown mode: {mode}")
+    return 0
 
 
 if __name__ == "__main__":
