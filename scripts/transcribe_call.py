@@ -128,15 +128,6 @@ def ms_to_ts(ms: int) -> str:
     return f"{m:02d}:{ss:06.3f}"
 
 
-def ms_to_srt(ms: int) -> str:
-    if ms < 0:
-        ms = 0
-    total_s, msec = divmod(ms, 1000)
-    h, rem = divmod(total_s, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d},{msec:03d}"
-
-
 def ms_to_vtt(ms: int) -> str:
     if ms < 0:
         ms = 0
@@ -469,23 +460,113 @@ def _fix_cjk_spacing(text: str) -> str:
     return " ".join(parts)
 
 
-def turns_to_srt(turns: List[Tuple[int, int, str, str]]) -> str:
-    lines: List[str] = []
-    for i, (b, e, spk, txt) in enumerate(turns, start=1):
-        lines.append(str(i))
-        lines.append(f"{ms_to_srt(b)} --> {ms_to_srt(e)}")
-        lines.append(f"{spk}: {txt}" if spk else txt)
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+def generate_dialogue_txt_mono(
+    wav: Path,
+    out_path: Path,
+    device: str,
+    model_name: str,
+    disable_update: bool,
+    merge_gap_ms: int,
+    max_seg_ms: int,
+    min_seg_ms: int,
+    max_turns: int,
+) -> None:
+    import soundfile as sf
+    from funasr import AutoModel
 
+    segs = get_vad_segments(wav, device=device, disable_update=disable_update)
+    segs = drop_short_segments(
+        split_long_segments(segs, max_seg_ms=max_seg_ms), min_seg_ms=min_seg_ms
+    )
+    if max_turns and max_turns > 0:
+        segs = segs[:max_turns]
 
-def turns_to_vtt(turns: List[Tuple[int, int, str, str]]) -> str:
-    lines: List[str] = ["WEBVTT", ""]
-    for b, e, spk, txt in turns:
-        lines.append(f"{ms_to_vtt(b)} --> {ms_to_vtt(e)}")
-        lines.append(f"{spk}: {txt}" if spk else txt)
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    audio, sr = sf.read(str(wav))
+    if sr != 16000:
+        raise RuntimeError(f"Expected 16k wav, got sr={sr}: {wav}")
+
+    use_sensevoice = "SenseVoice" in str(model_name)
+    cache_key = f"seg_asr|{model_name}|{device}|punc={'none' if use_sensevoice else 'ct-punc'}|disable_update={disable_update}"
+    model = _AUTOMODEL_CACHE.get(cache_key)
+    if model is None:
+        model = AutoModel(
+            model=model_name,
+            punc_model=(None if use_sensevoice else "ct-punc"),
+            device=device,
+            disable_update=disable_update,
+        )
+        _AUTOMODEL_CACHE[cache_key] = model
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        pending: Optional[Tuple[int, int, str, str]] = None
+
+        def flush_text_turn(turn: Tuple[int, int, str, str]) -> None:
+            b, e, spk, txt = turn
+            f.write(f"[{ms_to_vtt(b)}-{ms_to_vtt(e)}][{spk}] {txt}\n")
+
+        def merge_or_flush(new_turn: Tuple[int, int, str, str]) -> None:
+            nonlocal pending
+            if pending is None:
+                pending = new_turn
+                return
+            pb, pe, pspk, ptxt = pending
+            b, e, spk, txt = new_turn
+            if spk == pspk and b <= pe + merge_gap_ms:
+                pending = (
+                    pb,
+                    max(pe, e),
+                    pspk,
+                    (ptxt.rstrip() + " " + txt.lstrip()).strip(),
+                )
+                return
+            flush_text_turn(pending)
+            pending = new_turn
+
+        batch_audio: List[Any] = []
+        batch_meta: List[Tuple[int, int]] = []
+
+        def flush_batch() -> None:
+            nonlocal batch_audio, batch_meta
+            if not batch_audio:
+                return
+            kwargs: Dict[str, Any] = {}
+            if use_sensevoice:
+                kwargs.update({"language": "auto", "use_itn": True})
+            res = model.generate(input=batch_audio, cache={}, batch_size_s=0, **kwargs)
+            if not isinstance(res, list):
+                res = [res]
+            for (b, e), r0 in zip(batch_meta, res):
+                text = r0.get("text") if isinstance(r0, dict) else None
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                text = _fix_cjk_spacing(text)
+                if use_sensevoice:
+                    try:
+                        from funasr.utils.postprocess_utils import (
+                            rich_transcription_postprocess,
+                        )
+
+                        text = rich_transcription_postprocess(text)
+                    except Exception:
+                        pass
+                merge_or_flush((b, e, "SPK0", text.strip()))
+            batch_audio = []
+            batch_meta = []
+
+        for b_ms, e_ms in segs:
+            b = max(0, int(b_ms * sr / 1000))
+            e = min(len(audio), int(e_ms * sr / 1000))
+            if e - b < int(0.2 * sr):
+                continue
+            batch_audio.append(audio[b:e])
+            batch_meta.append((b_ms, e_ms))
+            if len(batch_audio) >= 16:
+                flush_batch()
+
+        flush_batch()
+        if pending is not None:
+            flush_text_turn(pending)
 
 
 def generate_dialogue_txt_stereo(
@@ -640,13 +721,12 @@ def main() -> int:
     parser.add_argument(
         "--dialogue",
         action="store_true",
-        help="For stereo calls: use VAD segments per channel and output a time-sorted dialogue transcript",
+        help="Generate dialogue txt ([start-end][speaker] content)",
     )
     parser.add_argument(
-        "--subtitle_format",
-        default="txt",
-        choices=["txt", "srt", "vtt"],
-        help="Subtitle output format when using --dialogue",
+        "--no_dialogue",
+        action="store_true",
+        help="Disable dialogue txt generation",
     )
     parser.add_argument(
         "--merge_gap_ms",
@@ -658,7 +738,7 @@ def main() -> int:
         "--max_seg_ms",
         type=int,
         default=15000,
-        help="Max duration of each subtitle segment (ms); long VAD segments will be split",
+        help="Max duration of each segment (ms); long segments will be split",
     )
     parser.add_argument(
         "--min_seg_ms",
@@ -675,7 +755,7 @@ def main() -> int:
     parser.add_argument(
         "--skip_full_asr",
         action="store_true",
-        help="Skip full-file ASR per channel; only generate dialogue subtitles",
+        help="Skip full-file ASR per channel; only generate dialogue txt",
     )
     parser.add_argument(
         "--disable_update",
@@ -683,6 +763,11 @@ def main() -> int:
         help="Disable funasr update check",
     )
     args = parser.parse_args()
+
+    if args.no_dialogue:
+        args.dialogue = False
+    else:
+        args.dialogue = True
 
     input_path = Path(args.input).expanduser().resolve()
     out_dir = Path(args.out_dir).expanduser().resolve()
@@ -739,66 +824,40 @@ def main() -> int:
             write_text(out_dir / f"{base}.combined.txt", combined_txt)
 
         if args.dialogue:
-            if args.subtitle_format == "txt":
-                generate_dialogue_txt_stereo(
-                    wav0=wav0,
-                    wav1=wav1,
-                    out_path=out_dir / f"{base}.dialogue.txt",
-                    device=args.device,
-                    model_name=args.model,
-                    disable_update=args.disable_update,
-                    merge_gap_ms=args.merge_gap_ms,
-                    max_seg_ms=args.max_seg_ms,
-                    min_seg_ms=args.min_seg_ms,
-                    max_turns=args.max_turns,
-                )
-            else:
-                segs0 = get_vad_segments(
-                    wav0, device=args.device, disable_update=args.disable_update
-                )
-                segs1 = get_vad_segments(
-                    wav1, device=args.device, disable_update=args.disable_update
-                )
-
-                segs0 = drop_short_segments(
-                    split_long_segments(segs0, max_seg_ms=args.max_seg_ms),
-                    min_seg_ms=args.min_seg_ms,
-                )
-                segs1 = drop_short_segments(
-                    split_long_segments(segs1, max_seg_ms=args.max_seg_ms),
-                    min_seg_ms=args.min_seg_ms,
-                )
-
-                if args.max_turns and args.max_turns > 0:
-                    segs0 = segs0[: args.max_turns]
-                    segs1 = segs1[: args.max_turns]
-
-                turns = asr_on_segments(
-                    wav0,
-                    segs0,
-                    speaker="CH0",
-                    device=args.device,
-                    model_name=args.model,
-                    disable_update=args.disable_update,
-                ) + asr_on_segments(
-                    wav1,
-                    segs1,
-                    speaker="CH1",
-                    device=args.device,
-                    model_name=args.model,
-                    disable_update=args.disable_update,
-                )
-                turns = merge_turns(turns, merge_gap_ms=args.merge_gap_ms)
-
-                if args.subtitle_format == "srt":
-                    write_text(out_dir / f"{base}.dialogue.srt", turns_to_srt(turns))
-                elif args.subtitle_format == "vtt":
-                    write_text(out_dir / f"{base}.dialogue.vtt", turns_to_vtt(turns))
+            generate_dialogue_txt_stereo(
+                wav0=wav0,
+                wav1=wav1,
+                out_path=out_dir / f"{base}.dialogue.txt",
+                device=args.device,
+                model_name=args.model,
+                disable_update=args.disable_update,
+                merge_gap_ms=args.merge_gap_ms,
+                max_seg_ms=args.max_seg_ms,
+                min_seg_ms=args.min_seg_ms,
+                max_turns=args.max_turns,
+            )
         return 0
 
     if mode == "diarize":
+        # For non-stereo inputs, default to a single-speaker dialogue txt.
         wav = out_dir / f"{base}.mono16k.wav"
         ffmpeg_to_wav_mono_16k(input_path, wav)
+
+        if args.dialogue:
+            generate_dialogue_txt_mono(
+                wav=wav,
+                out_path=out_dir / f"{base}.dialogue.txt",
+                device=args.device,
+                model_name=args.model,
+                disable_update=args.disable_update,
+                merge_gap_ms=args.merge_gap_ms,
+                max_seg_ms=args.max_seg_ms,
+                min_seg_ms=args.min_seg_ms,
+                max_turns=args.max_turns,
+            )
+            return 0
+
+        # Fallback: keep previous behavior as a plain transcript.
         transcribe(
             wav,
             out_dir / f"{base}.diarize",

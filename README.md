@@ -56,15 +56,16 @@ incoming_files/xxx.aac
 
 提示：`incoming_files/` 和 `outputs/` 默认已加入 `.gitignore`，不会上传到 GitHub（避免隐私泄露）。
 
-### 2) 生成字幕式 txt（推荐）
+### 2) 生成对话稿 txt（推荐）
 
-输出格式为一行一条：
+输出格式为一行一条（尽量统一 stereo/mono 两种输入）：
 
 ```text
 [00:00:05.140-00:00:13.370][CH0] 那个昨天昨天我不是跟你说...
+[00:00:06.120-00:00:06.730][CH1] 不知道
 ```
 
-命令：
+命令（AAC/MP3 都支持，会自动判断 stereo/mono）：
 
 ```bash
 python scripts/transcribe_call.py \
@@ -73,8 +74,6 @@ python scripts/transcribe_call.py \
   --mode auto \
   --device mps \
   --disable_update \
-  --dialogue \
-  --subtitle_format txt \
   --skip_full_asr
 ```
 
@@ -82,32 +81,12 @@ python scripts/transcribe_call.py \
 
 - `outputs/<文件名>.dialogue.txt`
 
-### 3) （可选）生成 SRT/VTT
-
-```bash
-python scripts/transcribe_call.py \
-  --input "incoming_files/xxx.aac" \
-  --out_dir outputs \
-  --mode auto \
-  --device mps \
-  --disable_update \
-  --dialogue \
-  --subtitle_format srt \
-  --skip_full_asr
-```
-
-输出文件：
-
-- `outputs/<文件名>.dialogue.srt` 或 `outputs/<文件名>.dialogue.vtt`
-
 ## 参数说明（常用）
 
 - `--mode auto`：自动判断声道；stereo 走拆声道流程，非 stereo 则走单声道流程。
 - `--device mps`：Apple Silicon 使用 MPS；也可以用 `cpu`。
-- `--dialogue`：启用“VAD 分段 -> 分段 ASR -> 按时间输出”的字幕模式。
-- `--subtitle_format txt|srt|vtt`：选择输出格式。
-- `--skip_full_asr`：只输出字幕，不输出整段 `ch0/ch1` 全文（更省时间、也更符合通话对话场景）。
-- `--max_seg_ms`：单条字幕最长时长（默认 15000ms）；长段会切开。
+- `--dialogue`：启用“VAD 分段 -> 分段 ASR -> 按时间输出”的对话稿模式。
+- `--max_seg_ms`：单条最长时长（默认 15000ms）；长段会切开。
 - `--min_seg_ms`：过滤过短的 VAD 段（默认 200ms）。
 - `--merge_gap_ms`：同一说话人相邻段间隔小于该值会合并。
 
