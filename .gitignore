@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local caches
+.ruff_cache/
+
+# Inputs/outputs may contain private audio/text
+incoming_files/
+outputs/
+
+# Virtualenvs/conda
+.venv/
+venv/
+env/
